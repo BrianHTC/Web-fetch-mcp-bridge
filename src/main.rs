@@ -863,17 +863,18 @@ impl BridgeGuiApp {
 }
 
 impl eframe::App for BridgeGuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         if !self.theme_applied {
-            self.apply_theme(ctx);
+            self.apply_theme(&ctx);
         }
 
         if let Some(ref tray_ctrl) = self.tray {
             if let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == tray_ctrl.show_id {
-                    self.restore_from_tray(ctx);
+                    self.restore_from_tray(&ctx);
                 } else if event.id == tray_ctrl.quit_id {
-                    self.end_bridge_process(ctx);
+                    self.end_bridge_process(&ctx);
                     return;
                 }
             }
@@ -885,7 +886,7 @@ impl eframe::App for BridgeGuiApp {
             }
             if self.config.minimize_to_tray_on_close && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_to_tray(ctx);
+                self.hide_to_tray(&ctx);
                 return;
             }
             self.stop_server();
@@ -899,12 +900,11 @@ impl eframe::App for BridgeGuiApp {
 
         let is_running = self.running.load(Ordering::SeqCst);
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Image::new(egui::include_image!("../Assets/app_icon_v2.png"))
-                        .fit_exact()
-                        .max_size(egui::vec2(22.0, 22.0)),
+                        .fit_to_exact_size(egui::vec2(22.0, 22.0)),
                 );
                 ui.heading(APP_TITLE);
                 ui.separator();
@@ -922,7 +922,7 @@ impl eframe::App for BridgeGuiApp {
                     }
                 }
                 if ui.checkbox(&mut self.config.dark_mode, "Dark Mode").changed() {
-                    self.apply_theme(ctx);
+                    self.apply_theme(&ctx);
                 }
                 ui.checkbox(
                     &mut self.config.minimize_to_tray_on_close,
@@ -937,7 +937,7 @@ impl eframe::App for BridgeGuiApp {
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.group(|ui| {
                     ui.strong("Server, Domain & HMAC Settings");
