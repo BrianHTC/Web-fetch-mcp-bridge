@@ -1,5 +1,3 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-
 use std::{
     collections::{BTreeMap, HashMap},
     fs as stdfs,
@@ -9,7 +7,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,12 +31,6 @@ use tray_icon::{
 };
 use uuid::Uuid;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
 type HmacSha256 = Hmac<Sha256>;
 
 const APP_TITLE: &str = "WebFetch-MCP bridge";
@@ -52,6 +43,10 @@ struct McpToolEntry {
     endpoint_url: String,
     rpc_tool_name: String,
     bearer_token: String,
+}
+
+fn default_font_size() -> f32 {
+    14.0
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +63,8 @@ struct BridgeConfig {
     allowed_root: String,
     staging_root: String,
     dark_mode: bool,
+    #[serde(default = "default_font_size")]
+    font_size: f32,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
     mcp_tools: Vec<McpToolEntry>,
@@ -92,6 +89,7 @@ impl Default for BridgeConfig {
             allowed_root: "C:\\BridgeWorkspace".into(),
             staging_root: "C:\\BridgeWorkspace\\.staging".into(),
             dark_mode: true,
+            font_size: 14.0,
             minimize_to_tray_on_close: true,
             mcp_tools: vec![McpToolEntry {
                 alias: "invoke-powershell".into(),
@@ -145,7 +143,6 @@ struct ServerState {
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     logs: Arc<Mutex<Vec<String>>>,
     http: reqwest::Client,
-    shutting_down: Arc<AtomicBool>,
 }
 
 impl ServerState {
@@ -538,33 +535,11 @@ async fn handle_commit(
                     );
                     return;
                 }
-                let mut command = tokio::process::Command::new("powershell");
-                command
-                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                let output = tokio::process::Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                     .arg(&script_path)
-                    .kill_on_drop(true);
-                #[cfg(target_os = "windows")]
-                command.creation_flags(CREATE_NO_WINDOW);
-
-                let output = match command.spawn() {
-                    Ok(mut child) => loop {
-                        if state_clone.shutting_down.load(Ordering::SeqCst) {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            break Err(std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "Bridge shutdown terminated PowerShell",
-                            ));
-                        }
-                        match child.try_wait() {
-                            Ok(Some(_)) => break child.wait_with_output().await,
-                            Ok(None) => sleep(Duration::from_millis(50)).await,
-                            Err(e) => break Err(e),
-                        }
-                    },
-                    Err(e) => Err(e),
-                };
-                let _ = fs::remove_file(&script_path).await;
+                    .output()
+                    .await;
                 let mut jobs = state_clone.jobs.write().await;
                 match output {
                     Ok(out) if out.status.success() => {
@@ -671,8 +646,6 @@ struct BridgeGuiApp {
     logs: Arc<Mutex<Vec<String>>>,
     running: Arc<AtomicBool>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    server_thread: Option<JoinHandle<()>>,
-    shutting_down: Arc<AtomicBool>,
     status_msg: String,
     theme_applied: bool,
     minimized_to_tray: bool,
@@ -688,6 +661,55 @@ struct BridgeGuiApp {
 }
 
 impl BridgeGuiApp {
+
+    fn apply_font_size(&self, ctx: &egui::Context) {
+        let font_size = self.config.font_size.clamp(10.0, 24.0);
+        let mut style = (*ctx.style()).clone();
+
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::new(
+                (font_size - 2.0).max(8.0),
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Monospace,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(
+                font_size + 4.0,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        ctx.set_style(style);
+    }
+
+
     fn new() -> Self {
         let cfg = BridgeConfig::load_or_default();
         let live_config = Arc::new(RwLock::new(cfg.clone()));
@@ -700,8 +722,6 @@ impl BridgeGuiApp {
             )])),
             running: Arc::new(AtomicBool::new(false)),
             shutdown_tx: None,
-            server_thread: None,
-            shutting_down: Arc::new(AtomicBool::new(false)),
             status_msg: "Stopped".into(),
             theme_applied: false,
             minimized_to_tray: false,
@@ -734,9 +754,8 @@ impl BridgeGuiApp {
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
         self.minimized_to_tray = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint();
     }
 
     fn end_bridge_process(&mut self, ctx: &egui::Context) {
@@ -744,11 +763,6 @@ impl BridgeGuiApp {
         self.tray = None;
         self.allow_real_exit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(250));
-            std::process::exit(0);
-        });
     }
 
     fn start_server(&mut self) {
@@ -775,9 +789,7 @@ impl BridgeGuiApp {
         let running = self.running.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
-        self.shutting_down.store(false, Ordering::SeqCst);
-        let shutting_down = self.shutting_down.clone();
-        let server_thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -798,7 +810,6 @@ impl BridgeGuiApp {
                         .timeout(Duration::from_secs(60))
                         .build()
                         .unwrap(),
-                    shutting_down,
                 };
 
                 let router = Router::new()
@@ -827,21 +838,16 @@ impl BridgeGuiApp {
             });
         });
 
-        self.server_thread = Some(server_thread);
         self.shutdown_tx = Some(tx);
         self.status_msg = format!("Running on {}:{}", self.config.bind_ip, self.config.port);
     }
 
     fn stop_server(&mut self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.server_thread.take() {
-            let _ = handle.join();
-        }
         self.running.store(false, Ordering::SeqCst);
-        self.status_msg = "Stopped".into();
+        self.status_msg = "Stopping...".into();
     }
 
     fn build_signed_url(&mut self) {
@@ -917,6 +923,7 @@ impl eframe::App for BridgeGuiApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             self.apply_theme(&ctx);
+            self.apply_font_size(&ctx);
         }
 
         if let Some(ref tray_ctrl) = self.tray {
@@ -945,7 +952,6 @@ impl eframe::App for BridgeGuiApp {
         }
 
         if self.minimized_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
 
@@ -975,6 +981,7 @@ impl eframe::App for BridgeGuiApp {
                 if ui.checkbox(&mut self.config.dark_mode, "Dark Mode").changed() {
                     self.apply_theme(&ctx);
                 }
+
                 ui.checkbox(
                     &mut self.config.minimize_to_tray_on_close,
                     "Minimize to tray on close",
@@ -1029,6 +1036,34 @@ impl eframe::App for BridgeGuiApp {
                                 egui::DragValue::new(&mut self.config.ts_window_secs)
                                     .range(10..=3600),
                             );
+                            ui.end_row();
+
+                            ui.label("Interface Font Size:");
+
+                            let old_font_size = self.config.font_size;
+
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.font_size,
+                                        10.0..=24.0,
+                                    )
+                                    .step_by(1.0)
+                                    .suffix(" px"),
+                                );
+
+                                ui.label(format!(
+                                    "{:.0} px",
+                                    self.config.font_size
+                                ));
+                            });
+
+                            if (self.config.font_size - old_font_size).abs()
+                                > f32::EPSILON
+                            {
+                                self.apply_font_size(&ctx);
+                            }
+
                             ui.end_row();
 
                             ui.label("Allowed Root Path:");
