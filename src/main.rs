@@ -830,6 +830,7 @@ struct BridgeGuiApp {
     sign_path: String,
     sign_raw_query: String,
     signed_url_preview: String,
+    generated_skill_preview: String,
 }
 
 impl BridgeGuiApp {
@@ -917,6 +918,7 @@ impl BridgeGuiApp {
             sign_path: "/run".into(),
             sign_raw_query: "t=m&a=my-server&tool=my-tool&p=%7B%7D".into(),
             signed_url_preview: String::new(),
+            generated_skill_preview: String::new(),
         }
     }
 
@@ -1056,6 +1058,74 @@ impl BridgeGuiApp {
             let _ = tx.send(DiscoveryResult { index, result });
             repaint_ctx.request_repaint();
         });
+    }
+
+    fn generate_ai_skill(&mut self) {
+        let public_base = if self.config.domain.contains("localhost")
+            || self.config.domain.starts_with("127.")
+        {
+            format!("http://{}:{}", self.config.bind_ip, self.config.port)
+        } else {
+            format!("https://{}", self.config.domain.trim())
+        };
+
+        let mut servers = String::new();
+        for server in &self.config.mcp_servers {
+            servers.push_str(&format!("\n## Server: {}\n", server.alias));
+            servers.push_str(&format!("Bridge alias: `{}`\n\n", server.alias));
+            if server.tools.is_empty() {
+                servers.push_str("No cached tools. Run Discover Tools in the bridge before using this server.\n");
+                continue;
+            }
+            for tool in &server.tools {
+                servers.push_str(&format!("\n### Tool: `{}`\n", tool.name));
+                if !tool.description.is_empty() {
+                    servers.push_str(&format!("{}\n", tool.description));
+                }
+                let schema = serde_json::to_string_pretty(&tool.input_schema)
+                    .unwrap_or_else(|_| "{}".into());
+                servers.push_str("\nInput schema:\n\n```json\n");
+                servers.push_str(&schema);
+                servers.push_str("\n```\n");
+            }
+        }
+
+        self.generated_skill_preview = format!(
+            r#"---
+name: webfetch-bridge-tools
+description: invoke the configured mcp tools exposed through the webfetch-mcp bridge. use when a request requires one of the listed bridge tool names or server aliases.
+---
+# WebFetch MCP Bridge Tools
+
+Use the bridge at `{public_base}` to invoke configured MCP tools.
+
+## Required request format
+
+Send `GET {public_base}/run` with these query parameters:
+
+- `t=m`
+- `a=<server-alias>`
+- `tool=<tool-name>`
+- `p=<url-encoded-json-arguments>`
+- `ts=<current-unix-seconds>`
+- `sig=<hmac-sha256-signature>`
+
+Construct the canonical message as `GET\n/run\n<sorted-decoded-query-without-sig>`. Sign it with the bridge HMAC secret supplied through a secure runtime secret. Never store or print the secret in chat, logs, or this skill. The timestamp must be inside the bridge window of {} seconds.
+
+Use only server aliases and tool names listed below. Validate arguments against each tool's input schema. Do not invent unavailable tools.
+{}
+"#,
+            self.config.ts_window_secs,
+            servers
+        );
+
+        let output_dir = PathBuf::from("generated_skill");
+        match stdfs::create_dir_all(&output_dir)
+            .and_then(|_| stdfs::write(output_dir.join("SKILL.md"), &self.generated_skill_preview))
+        {
+            Ok(_) => self.status_msg = "Generated generated_skill\\SKILL.md".into(),
+            Err(error) => self.status_msg = format!("Skill generation failed: {error}"),
+        }
     }
 
     fn build_signed_url(&mut self) {
@@ -1393,6 +1463,23 @@ impl eframe::App for BridgeGuiApp {
                             self.new_server_bearer.clear();
                             self.status_msg = "MCP server added. Click Discover Tools to inspect it.".into();
                         }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.strong("AI Skill Generator");
+                    ui.label("Generate a SKILL.md from the configured MCP aliases and discovered tool schemas. The HMAC secret is never embedded.");
+                    if ui.button("Generate AI Skill").clicked() {
+                        self.generate_ai_skill();
+                    }
+                    if !self.generated_skill_preview.is_empty() {
+                        ui.label("Saved to generated_skill\SKILL.md");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.generated_skill_preview)
+                                .desired_rows(12)
+                                .code_editor(),
+                        );
                     }
                 });
 
