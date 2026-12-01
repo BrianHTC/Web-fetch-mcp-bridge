@@ -7,6 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -40,10 +41,9 @@ const CONFIG_FILE: &str = "bridge_config.json";
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../Assets/app_icon_v2.png");
 
 #[derive(Clone, Serialize, Deserialize)]
-struct McpToolEntry {
+struct McpServerEntry {
     alias: String,
     endpoint_url: String,
-    rpc_tool_name: String,
     bearer_token: String,
 }
 
@@ -58,10 +58,6 @@ struct BridgeConfig {
     domain: String,
     hmac_secret: String,
     ts_window_secs: i64,
-    omnisearch_url: String,
-    omnisearch_api_key: String,
-    default_poshmcp_url: String,
-    default_poshmcp_bearer: String,
     allowed_root: String,
     staging_root: String,
     dark_mode: bool,
@@ -69,7 +65,8 @@ struct BridgeConfig {
     font_size: f32,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
-    mcp_tools: Vec<McpToolEntry>,
+    #[serde(default, alias = "mcp_tools")]
+    mcp_servers: Vec<McpServerEntry>,
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -84,21 +81,12 @@ impl Default for BridgeConfig {
             domain: "bridge.yourdomain.com".into(),
             hmac_secret: "change-this-to-a-strong-random-secret".into(),
             ts_window_secs: 120,
-            omnisearch_url: "http://127.0.0.1:27123/omnisearch".into(),
-            omnisearch_api_key: String::new(),
-            default_poshmcp_url: "http://127.0.0.1:3000/mcp".into(),
-            default_poshmcp_bearer: String::new(),
             allowed_root: "C:\\BridgeWorkspace".into(),
             staging_root: "C:\\BridgeWorkspace\\.staging".into(),
             dark_mode: true,
             font_size: 14.0,
             minimize_to_tray_on_close: true,
-            mcp_tools: vec![McpToolEntry {
-                alias: "invoke-powershell".into(),
-                endpoint_url: "http://127.0.0.1:3000/mcp".into(),
-                rpc_tool_name: "invoke-powershell".into(),
-                bearer_token: String::new(),
-            }],
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -163,11 +151,11 @@ impl ServerState {
 struct RunParams {
     t: String,
     #[serde(default)]
-    q: Option<String>,
-    #[serde(default)]
     p: Option<String>,
     #[serde(default)]
     a: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
     #[serde(default)]
     f: Option<String>,
     ts: i64,
@@ -361,6 +349,7 @@ async fn handle_run(
     let cfg = state.config.read().await.clone();
     let path = uri.path();
     let raw_query = uri.query().unwrap_or("");
+
     if let Err((code, msg)) =
         verify_domain_and_hmac(&cfg, &headers, "GET", path, raw_query, params.ts, &params.sig)
     {
@@ -369,57 +358,58 @@ async fn handle_run(
     }
 
     match params.t.as_str() {
-        "o" => {
-            let query_str = params.q.unwrap_or_default();
-            let mut req = state
-                .http
-                .get(&cfg.omnisearch_url)
-                .query(&[("q", query_str.as_str())]);
-            if !cfg.omnisearch_api_key.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", cfg.omnisearch_api_key.trim()));
-            }
-            let out = match req.send().await {
-                Ok(r) => match r.text().await {
-                    Ok(t) => t,
-                    Err(e) => format!("Omnisearch read error: {e}"),
-                },
-                Err(e) => format!("Omnisearch request error: {e}"),
-            };
-            format_body(out, params.f.as_deref())
-        }
         "m" => {
-            let alias = params.a.clone().unwrap_or_default();
-            let args_json: Value = params
-                .p
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({ "input": params.p.unwrap_or_default() }));
+            let server_alias = params.a.unwrap_or_default();
+            let tool_name = params.tool.unwrap_or_default();
 
-            if let Some(entry) = cfg.mcp_tools.iter().find(|t| t.alias == alias) {
-                let res = call_mcp_tool(
-                    &state.http,
-                    &entry.endpoint_url,
-                    &entry.bearer_token,
-                    &entry.rpc_tool_name,
-                    args_json,
-                )
-                .await
-                .unwrap_or_else(|e| e);
-                return format_body(res, params.f.as_deref());
+            if server_alias.trim().is_empty() {
+                return format_body("Missing MCP server alias: a".into(), params.f.as_deref());
             }
 
-            let fallback = call_mcp_tool(
+            if tool_name.trim().is_empty() {
+                return format_body("Missing MCP tool name: tool".into(), params.f.as_deref());
+            }
+
+            let args_value = match params.p.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return format_body(
+                            format!("Invalid MCP arguments JSON: {error}"),
+                            params.f.as_deref(),
+                        );
+                    }
+                },
+                _ => json!({}),
+            };
+
+            let Some(server) = cfg
+                .mcp_servers
+                .iter()
+                .find(|server| server.alias.eq_ignore_ascii_case(&server_alias))
+            else {
+                return format_body(
+                    format!("Unknown MCP server alias: {server_alias}"),
+                    params.f.as_deref(),
+                );
+            };
+
+            let result = call_mcp_tool(
                 &state.http,
-                &cfg.default_poshmcp_url,
-                &cfg.default_poshmcp_bearer,
-                "invoke-powershell",
-                args_json,
+                &server.endpoint_url,
+                &server.bearer_token,
+                &tool_name,
+                args_value,
             )
             .await
-            .unwrap_or_else(|e| e);
-            format_body(fallback, params.f.as_deref())
+            .unwrap_or_else(|error| error);
+
+            format_body(result, params.f.as_deref())
         }
-        other => format_body(format!("Unsupported run type: {other}"), params.f.as_deref()),
+        other => format_body(
+            format!("Unsupported run type: {other}"),
+            params.f.as_deref(),
+        ),
     }
 }
 
@@ -611,14 +601,18 @@ fn load_rgba_icon(png_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), width, height))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TrayAction {
+    ShowGui,
+    EndBridge,
+}
+
 struct TrayController {
     _tray: TrayIcon,
-    show_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
 }
 
 impl TrayController {
-    fn new() -> Option<Self> {
+    fn new(action_tx: Sender<TrayAction>, repaint_ctx: egui::Context) -> Option<Self> {
         let (rgba, width, height) = load_rgba_icon(ICON_PNG_BYTES)?;
         let tray_icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
         let menu = Menu::new();
@@ -626,19 +620,33 @@ impl TrayController {
         let quit_item = MenuItem::new("End Bridge", true, None);
         let show_id = show_item.id().clone();
         let quit_id = quit_item.id().clone();
+
         menu.append(&show_item).ok()?;
         menu.append(&quit_item).ok()?;
+
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let action = if event.id == show_id {
+                Some(TrayAction::ShowGui)
+            } else if event.id == quit_id {
+                Some(TrayAction::EndBridge)
+            } else {
+                None
+            };
+
+            if let Some(action) = action {
+                let _ = action_tx.send(action);
+                repaint_ctx.request_repaint();
+            }
+        }));
+
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(APP_TITLE)
             .with_icon(tray_icon)
             .build()
             .ok()?;
-        Some(Self {
-            _tray: tray,
-            show_id,
-            quit_id,
-        })
+
+        Some(Self { _tray: tray })
     }
 }
 
@@ -653,10 +661,10 @@ struct BridgeGuiApp {
     minimized_to_tray: bool,
     allow_real_exit: bool,
     tray: Option<TrayController>,
-    new_alias: String,
-    new_endpoint: String,
-    new_rpc_name: String,
-    new_bearer: String,
+    tray_action_rx: Receiver<TrayAction>,
+    new_server_alias: String,
+    new_server_endpoint: String,
+    new_server_bearer: String,
     sign_path: String,
     sign_raw_query: String,
     signed_url_preview: String,
@@ -718,10 +726,11 @@ impl BridgeGuiApp {
     }
 
 
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let cfg = BridgeConfig::load_or_default();
         let live_config = Arc::new(RwLock::new(cfg.clone()));
-        let tray = TrayController::new();
+        let (tray_action_tx, tray_action_rx) = mpsc::channel();
+        let tray = TrayController::new(tray_action_tx, ctx.clone());
         Self {
             config: cfg,
             live_config,
@@ -735,12 +744,12 @@ impl BridgeGuiApp {
             minimized_to_tray: false,
             allow_real_exit: false,
             tray,
-            new_alias: String::new(),
-            new_endpoint: "http://127.0.0.1:3000/mcp".into(),
-            new_rpc_name: String::new(),
-            new_bearer: String::new(),
+            tray_action_rx,
+            new_server_alias: String::new(),
+            new_server_endpoint: String::new(),
+            new_server_bearer: String::new(),
             sign_path: "/run".into(),
-            sign_raw_query: "t=o&q=project%20notes".into(),
+            sign_raw_query: "t=m&a=my-server&tool=my-tool&p=%7B%7D".into(),
             signed_url_preview: String::new(),
         }
     }
@@ -762,6 +771,7 @@ impl BridgeGuiApp {
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
         self.minimized_to_tray = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
@@ -934,11 +944,10 @@ impl eframe::App for BridgeGuiApp {
             self.apply_font_size(&ctx);
         }
 
-        if let Some(ref tray_ctrl) = self.tray {
-            if let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == tray_ctrl.show_id {
-                    self.restore_from_tray(&ctx);
-                } else if event.id == tray_ctrl.quit_id {
+        while let Ok(action) = self.tray_action_rx.try_recv() {
+            match action {
+                TrayAction::ShowGui => self.restore_from_tray(&ctx),
+                TrayAction::EndBridge => {
                     self.end_bridge_process(&ctx);
                     return;
                 }
@@ -1059,11 +1068,6 @@ impl eframe::App for BridgeGuiApp {
                                     .step_by(1.0)
                                     .suffix(" px"),
                                 );
-
-                                ui.label(format!(
-                                    "{:.0} px",
-                                    self.config.font_size
-                                ));
                             });
 
                             if (self.config.font_size - old_font_size).abs()
@@ -1086,90 +1090,74 @@ impl eframe::App for BridgeGuiApp {
 
                 ui.add_space(8.0);
                 ui.group(|ui| {
-                    ui.strong("Omnisearch & Default PoshMCP Settings");
-                    egui::Grid::new("backends_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Omnisearch URL:");
-                            ui.text_edit_singleline(&mut self.config.omnisearch_url);
-                            ui.end_row();
+                    ui.strong("MCP Servers");
+                    ui.label(
+                        "Add any Streamable HTTP MCP endpoint. Tool names are supplied dynamically when calling the bridge.",
+                    );
 
-                            ui.label("Omnisearch API Key:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.omnisearch_api_key)
-                                    .password(true),
-                            );
-                            ui.end_row();
-
-                            ui.label("Default PoshMCP URL:");
-                            ui.text_edit_singleline(&mut self.config.default_poshmcp_url);
-                            ui.end_row();
-
-                            ui.label("Default PoshMCP Bearer:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.default_poshmcp_bearer)
-                                    .password(true),
-                            );
-                            ui.end_row();
-                        });
-                });
-
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.strong("MCP Tool Aliases");
                     let mut remove_idx: Option<usize> = None;
-                    for (idx, tool) in self.config.mcp_tools.iter().enumerate() {
+                    for (idx, server) in self.config.mcp_servers.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{} -> {} ({})",
-                                tool.alias, tool.endpoint_url, tool.rpc_tool_name
-                            ));
+                            ui.label(format!("{} -> {}", server.alias, server.endpoint_url));
                             if ui.small_button("Remove").clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
                     }
                     if let Some(idx) = remove_idx {
-                        self.config.mcp_tools.remove(idx);
+                        self.config.mcp_servers.remove(idx);
                     }
 
                     ui.separator();
-                    egui::Grid::new("add_mcp_grid")
+                    egui::Grid::new("add_mcp_server_grid")
                         .num_columns(2)
                         .spacing([8.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label("Alias:");
-                            ui.text_edit_singleline(&mut self.new_alias);
+                            ui.label("Server Alias:");
+                            ui.text_edit_singleline(&mut self.new_server_alias);
                             ui.end_row();
 
                             ui.label("Endpoint URL:");
-                            ui.text_edit_singleline(&mut self.new_endpoint);
-                            ui.end_row();
-
-                            ui.label("RPC Tool Name:");
-                            ui.text_edit_singleline(&mut self.new_rpc_name);
+                            ui.text_edit_singleline(&mut self.new_server_endpoint);
                             ui.end_row();
 
                             ui.label("Bearer Token:");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.new_bearer).password(true),
+                                egui::TextEdit::singleline(&mut self.new_server_bearer)
+                                    .password(true),
                             );
                             ui.end_row();
                         });
-                    if ui.button("Add MCP Tool").clicked() && !self.new_alias.trim().is_empty() {
-                        self.config.mcp_tools.push(McpToolEntry {
-                            alias: self.new_alias.trim().into(),
-                            endpoint_url: self.new_endpoint.trim().into(),
-                            rpc_tool_name: self.new_rpc_name.trim().into(),
-                            bearer_token: self.new_bearer.trim().into(),
-                        });
-                        self.new_alias.clear();
-                        self.new_rpc_name.clear();
-                        self.new_bearer.clear();
+
+                    let can_add = !self.new_server_alias.trim().is_empty()
+                        && !self.new_server_endpoint.trim().is_empty();
+
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("Add MCP Server"))
+                        .clicked()
+                    {
+                        let alias = self.new_server_alias.trim();
+                        let duplicate = self
+                            .config
+                            .mcp_servers
+                            .iter()
+                            .any(|server| server.alias.eq_ignore_ascii_case(alias));
+
+                        if duplicate {
+                            self.status_msg = format!("MCP server alias already exists: {alias}");
+                        } else {
+                            self.config.mcp_servers.push(McpServerEntry {
+                                alias: alias.into(),
+                                endpoint_url: self.new_server_endpoint.trim().into(),
+                                bearer_token: self.new_server_bearer.trim().into(),
+                            });
+                            self.new_server_alias.clear();
+                            self.new_server_endpoint.clear();
+                            self.new_server_bearer.clear();
+                            self.status_msg = "MCP server added".into();
+                        }
                     }
                 });
-
                 ui.add_space(8.0);
                 ui.group(|ui| {
                     ui.strong("Signed GET URL Generator");
@@ -1228,7 +1216,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(BridgeGuiApp::new()))
+            Ok(Box::new(BridgeGuiApp::new(&cc.egui_ctx)))
         }),
     )
 }
