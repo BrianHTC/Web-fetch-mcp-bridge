@@ -46,6 +46,11 @@ struct McpToolEntry {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+
+fn default_font_size() -> f32 {
+    14.0
+}
+
 struct BridgeConfig {
     bind_ip: String,
     port: u16,
@@ -59,6 +64,8 @@ struct BridgeConfig {
     allowed_root: String,
     staging_root: String,
     dark_mode: bool,
+    #[serde(default = "default_font_size")]
+    font_size: f32,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
     mcp_tools: Vec<McpToolEntry>,
@@ -83,6 +90,7 @@ impl Default for BridgeConfig {
             allowed_root: "C:\\BridgeWorkspace".into(),
             staging_root: "C:\\BridgeWorkspace\\.staging".into(),
             dark_mode: true,
+            font_size: 14.0,
             minimize_to_tray_on_close: true,
             mcp_tools: vec![McpToolEntry {
                 alias: "invoke-powershell".into(),
@@ -654,6 +662,55 @@ struct BridgeGuiApp {
 }
 
 impl BridgeGuiApp {
+
+    fn apply_font_size(&self, ctx: &egui::Context) {
+        let font_size = self.config.font_size.clamp(10.0, 24.0);
+        let mut style = (*ctx.style()).clone();
+
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::new(
+                (font_size - 2.0).max(8.0),
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::new(
+                font_size,
+                egui::FontFamily::Monospace,
+            ),
+        );
+
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(
+                font_size + 4.0,
+                egui::FontFamily::Proportional,
+            ),
+        );
+
+        ctx.set_style(style);
+    }
+
+
     fn new() -> Self {
         let cfg = BridgeConfig::load_or_default();
         let live_config = Arc::new(RwLock::new(cfg.clone()));
@@ -867,6 +924,7 @@ impl eframe::App for BridgeGuiApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             self.apply_theme(&ctx);
+            self.apply_font_size(&ctx);
         }
 
         if let Some(ref tray_ctrl) = self.tray {
@@ -924,6 +982,27 @@ impl eframe::App for BridgeGuiApp {
                 if ui.checkbox(&mut self.config.dark_mode, "Dark Mode").changed() {
                     self.apply_theme(&ctx);
                 }
+
+                ui.horizontal(|ui| {
+                    ui.label("Font Size:");
+
+                    let old_font_size = self.config.font_size;
+
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.config.font_size,
+                            10.0..=24.0,
+                        )
+                        .step_by(1.0)
+                        .suffix(" px"),
+                    );
+
+                    if (self.config.font_size - old_font_size).abs()
+                        > f32::EPSILON
+                    {
+                        self.apply_font_size(&ctx);
+                    }
+                });
                 ui.checkbox(
                     &mut self.config.minimize_to_tray_on_close,
                     "Minimize to tray on close",
