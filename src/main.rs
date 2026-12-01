@@ -1474,7 +1474,7 @@ impl eframe::App for BridgeGuiApp {
                         self.generate_ai_skill();
                     }
                     if !self.generated_skill_preview.is_empty() {
-                        ui.label("Saved to generated_skill\SKILL.md");
+                        ui.label(r"Saved to generated_skill\skill.zip");
                         ui.add(
                             egui::TextEdit::multiline(&mut self.generated_skill_preview)
                                 .desired_rows(12)
