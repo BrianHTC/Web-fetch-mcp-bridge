@@ -45,12 +45,11 @@ struct McpToolEntry {
     bearer_token: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-
 fn default_font_size() -> f32 {
     14.0
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct BridgeConfig {
     bind_ip: String,
     port: u16,
@@ -983,26 +982,6 @@ impl eframe::App for BridgeGuiApp {
                     self.apply_theme(&ctx);
                 }
 
-                ui.horizontal(|ui| {
-                    ui.label("Font Size:");
-
-                    let old_font_size = self.config.font_size;
-
-                    ui.add(
-                        egui::Slider::new(
-                            &mut self.config.font_size,
-                            10.0..=24.0,
-                        )
-                        .step_by(1.0)
-                        .suffix(" px"),
-                    );
-
-                    if (self.config.font_size - old_font_size).abs()
-                        > f32::EPSILON
-                    {
-                        self.apply_font_size(&ctx);
-                    }
-                });
                 ui.checkbox(
                     &mut self.config.minimize_to_tray_on_close,
                     "Minimize to tray on close",
@@ -1057,6 +1036,34 @@ impl eframe::App for BridgeGuiApp {
                                 egui::DragValue::new(&mut self.config.ts_window_secs)
                                     .range(10..=3600),
                             );
+                            ui.end_row();
+
+                            ui.label("Interface Font Size:");
+
+                            let old_font_size = self.config.font_size;
+
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.font_size,
+                                        10.0..=24.0,
+                                    )
+                                    .step_by(1.0)
+                                    .suffix(" px"),
+                                );
+
+                                ui.label(format!(
+                                    "{:.0} px",
+                                    self.config.font_size
+                                ));
+                            });
+
+                            if (self.config.font_size - old_font_size).abs()
+                                > f32::EPSILON
+                            {
+                                self.apply_font_size(&ctx);
+                            }
+
                             ui.end_row();
 
                             ui.label("Allowed Root Path:");
