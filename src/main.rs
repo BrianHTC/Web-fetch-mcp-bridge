@@ -50,9 +50,20 @@ struct DiscoveredMcpTool {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct McpHeaderEntry {
+    name: String,
+    value: String,
+    #[serde(default)]
+    secret: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct McpServerEntry {
     alias: String,
     endpoint_url: String,
+    #[serde(default)]
+    headers: Vec<McpHeaderEntry>,
+    #[serde(default, skip_serializing)]
     bearer_token: String,
     #[serde(default)]
     tools: Vec<DiscoveredMcpTool>,
@@ -341,18 +352,16 @@ fn parse_mcp_json(body: &str) -> Result<Value, String> {
 async fn post_mcp_json(
     http: &reqwest::Client,
     endpoint_url: &str,
-    bearer_token: &str,
+    headers: &[McpHeaderEntry],
     session_id: Option<&str>,
     payload: &Value,
 ) -> Result<(Value, Option<String>), String> {
-    let mut request = http
+    let request = http
         .post(endpoint_url)
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(payload);
-    if !bearer_token.trim().is_empty() {
-        request = request.bearer_auth(bearer_token.trim());
-    }
+    let mut request = apply_mcp_headers(request, headers)?;
     if let Some(session_id) = session_id {
         request = request.header("Mcp-Session-Id", session_id);
     }
@@ -372,7 +381,7 @@ async fn post_mcp_json(
 
 async fn discover_mcp_tools(
     endpoint_url: &str,
-    bearer_token: &str,
+    headers: &[McpHeaderEntry],
 ) -> Result<Vec<DiscoveredMcpTool>, String> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
@@ -395,7 +404,7 @@ async fn discover_mcp_tools(
         }
     });
     let (initialize_response, session_id) =
-        post_mcp_json(&http, endpoint_url, bearer_token, None, &initialize).await?;
+        post_mcp_json(&http, endpoint_url, headers, None, &initialize).await?;
     if initialize_response.get("error").is_some() {
         return Err(format!("MCP initialize failed: {}", initialize_response["error"]));
     }
@@ -413,9 +422,7 @@ async fn discover_mcp_tools(
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&initialized);
-    if !bearer_token.trim().is_empty() {
-        notification_request = notification_request.bearer_auth(bearer_token.trim());
-    }
+    notification_request = apply_mcp_headers(notification_request, headers)?;
     if let Some(ref session) = session_id {
         notification_request = notification_request.header("Mcp-Session-Id", session);
     }
@@ -446,7 +453,7 @@ async fn discover_mcp_tools(
         let (response, _) = post_mcp_json(
             &http,
             endpoint_url,
-            bearer_token,
+            headers,
             session_id.as_deref(),
             &request,
         )
@@ -474,10 +481,50 @@ async fn discover_mcp_tools(
     Ok(tools)
 }
 
+fn is_reserved_mcp_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "connection"
+            | "transfer-encoding"
+            | "mcp-session-id"
+    )
+}
+
+fn apply_mcp_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &[McpHeaderEntry],
+) -> Result<reqwest::RequestBuilder, String> {
+    for entry in headers {
+        if is_reserved_mcp_header(&entry.name) {
+            return Err(format!("Reserved MCP header is not allowed: {}", entry.name));
+        }
+        let name = reqwest::header::HeaderName::from_bytes(entry.name.trim().as_bytes())
+            .map_err(|error| format!("Invalid MCP header name '{}': {error}", entry.name))?;
+        let value = reqwest::header::HeaderValue::from_str(entry.value.trim())
+            .map_err(|error| format!("Invalid value for MCP header '{}': {error}", entry.name))?;
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn effective_mcp_headers(server: &McpServerEntry) -> Vec<McpHeaderEntry> {
+    let mut headers = server.headers.clone();
+    if headers.is_empty() && !server.bearer_token.trim().is_empty() {
+        headers.push(McpHeaderEntry {
+            name: "Authorization".into(),
+            value: format!("Bearer {}", server.bearer_token.trim()),
+            secret: true,
+        });
+    }
+    headers
+}
+
 async fn call_mcp_tool(
     http: &reqwest::Client,
     endpoint_url: &str,
-    bearer_token: &str,
+    headers: &[McpHeaderEntry],
     tool_name: &str,
     args_val: Value,
 ) -> Result<String, String> {
@@ -490,11 +537,7 @@ async fn call_mcp_tool(
             "arguments": args_val,
         }),
     };
-
-    let mut req_builder = http.post(endpoint_url).json(&rpc_req);
-    if !bearer_token.trim().is_empty() {
-        req_builder = req_builder.bearer_auth(bearer_token.trim());
-    }
+    let req_builder = apply_mcp_headers(http.post(endpoint_url).json(&rpc_req), headers)?;
 
     let resp = req_builder.send().await.map_err(|e| format!("MCP request failed: {e}"))?;
     let status = resp.status();
@@ -554,7 +597,7 @@ async fn handle_run(
             let result = call_mcp_tool(
                 &state.http,
                 &server.endpoint_url,
-                &server.bearer_token,
+                &effective_mcp_headers(server),
                 &tool_name,
                 args_value,
             )
@@ -826,7 +869,10 @@ struct BridgeGuiApp {
     discovering: Option<usize>,
     new_server_alias: String,
     new_server_endpoint: String,
-    new_server_bearer: String,
+    new_header_name: String,
+    new_header_value: String,
+    new_header_secret: bool,
+    new_server_headers: Vec<McpHeaderEntry>,
     sign_path: String,
     sign_raw_query: String,
     signed_url_preview: String,
@@ -914,7 +960,10 @@ impl BridgeGuiApp {
             discovering: None,
             new_server_alias: String::new(),
             new_server_endpoint: String::new(),
-            new_server_bearer: String::new(),
+            new_header_name: String::new(),
+            new_header_value: String::new(),
+            new_header_secret: true,
+            new_server_headers: Vec::new(),
             sign_path: "/run".into(),
             sign_raw_query: "t=m&a=my-server&tool=my-tool&p=%7B%7D".into(),
             signed_url_preview: String::new(),
@@ -1052,7 +1101,7 @@ impl BridgeGuiApp {
                 .and_then(|runtime| {
                     runtime.block_on(discover_mcp_tools(
                         &server.endpoint_url,
-                        &server.bearer_token,
+                        &effective_mcp_headers(&server),
                     ))
                 });
             let _ = tx.send(DiscoveryResult { index, result });
@@ -1428,13 +1477,53 @@ impl eframe::App for BridgeGuiApp {
                             ui.label("Endpoint URL:");
                             ui.text_edit_singleline(&mut self.new_server_endpoint);
                             ui.end_row();
-                            ui.label("Bearer Token:");
+                            ui.label("Header Name:");
+                            ui.text_edit_singleline(&mut self.new_header_name);
+                            ui.end_row();
+
+                            ui.label("Header Value:");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.new_server_bearer)
-                                    .password(true),
+                                egui::TextEdit::singleline(&mut self.new_header_value).password(self.new_header_secret),
                             );
                             ui.end_row();
+
+                            ui.label("Secret:");
+                            ui.checkbox(&mut self.new_header_secret, "Hide value");
+                            ui.end_row();
                         });
+                    if ui
+                        .add_enabled(
+                            !self.new_header_name.trim().is_empty()
+                                && !self.new_header_value.trim().is_empty()
+                                && !is_reserved_mcp_header(&self.new_header_name),
+                            egui::Button::new("Add Header"),
+                        )
+                        .clicked()
+                    {
+                        self.new_server_headers.push(McpHeaderEntry {
+                            name: self.new_header_name.trim().into(),
+                            value: self.new_header_value.trim().into(),
+                            secret: self.new_header_secret,
+                        });
+                        self.new_header_name.clear();
+                        self.new_header_value.clear();
+                        self.new_header_secret = true;
+                    }
+
+                    let mut remove_header: Option<usize> = None;
+                    for (index, header) in self.new_server_headers.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.monospace(&header.name);
+                            ui.label(if header.secret { "••••••••" } else { &header.value });
+                            if ui.small_button("Remove").clicked() {
+                                remove_header = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = remove_header {
+                        self.new_server_headers.remove(index);
+                    }
+
                     let can_add = !self.new_server_alias.trim().is_empty()
                         && (self.new_server_endpoint.trim().starts_with("http://")
                             || self.new_server_endpoint.trim().starts_with("https://"));
@@ -1455,12 +1544,12 @@ impl eframe::App for BridgeGuiApp {
                             self.config.mcp_servers.push(McpServerEntry {
                                 alias: alias.into(),
                                 endpoint_url: self.new_server_endpoint.trim().into(),
-                                bearer_token: self.new_server_bearer.trim().into(),
+                                headers: std::mem::take(&mut self.new_server_headers),
+                                bearer_token: String::new(),
                                 tools: Vec::new(),
                             });
                             self.new_server_alias.clear();
                             self.new_server_endpoint.clear();
-                            self.new_server_bearer.clear();
                             self.status_msg = "MCP server added. Click Discover Tools to inspect it.".into();
                         }
                     }
