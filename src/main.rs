@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::{fs, sync::RwLock, time::sleep};
+use tokio::{fs, sync::RwLock};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     TrayIcon, TrayIconBuilder,
@@ -664,49 +664,55 @@ impl BridgeGuiApp {
 
     fn apply_font_size(&self, ctx: &egui::Context) {
         let font_size = self.config.font_size.clamp(10.0, 24.0);
-        let mut style = (*ctx.style()).clone();
 
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::new(
-                (font_size - 2.0).max(8.0),
-                egui::FontFamily::Proportional,
-            ),
-        );
+        for theme in [
+            egui::Theme::Dark,
+            egui::Theme::Light,
+        ] {
+            let mut style = (*ctx.style_of(theme)).clone();
 
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::new(
-                font_size,
-                egui::FontFamily::Proportional,
-            ),
-        );
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::new(
+                    (font_size - 2.0).max(8.0),
+                    egui::FontFamily::Proportional,
+                ),
+            );
 
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::new(
-                font_size,
-                egui::FontFamily::Proportional,
-            ),
-        );
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                egui::FontId::new(
+                    font_size,
+                    egui::FontFamily::Proportional,
+                ),
+            );
 
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::new(
-                font_size,
-                egui::FontFamily::Monospace,
-            ),
-        );
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::new(
+                    font_size,
+                    egui::FontFamily::Proportional,
+                ),
+            );
 
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::new(
-                font_size + 4.0,
-                egui::FontFamily::Proportional,
-            ),
-        );
+            style.text_styles.insert(
+                egui::TextStyle::Monospace,
+                egui::FontId::new(
+                    font_size,
+                    egui::FontFamily::Monospace,
+                ),
+            );
 
-        ctx.set_style(style);
+            style.text_styles.insert(
+                egui::TextStyle::Heading,
+                egui::FontId::new(
+                    font_size + 4.0,
+                    egui::FontFamily::Proportional,
+                ),
+            );
+
+            ctx.set_style_of(theme, style);
+        }
     }
 
 
