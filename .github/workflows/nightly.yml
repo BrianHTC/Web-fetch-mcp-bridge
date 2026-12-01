@@ -9,61 +9,74 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: nightly-release
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Windows nightly
     runs-on: windows-latest
+    timeout-minutes: 45
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
 
     steps:
-      - name: Exclude workspace from Windows Defender
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath "${{ github.workspace }}"
-          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
-
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Install Rust
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust builds
+      - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: windows-release
 
-      - name: Build
+      - name: Exclude build folders from Windows Defender
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}\target"
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo\registry"
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo\git"
+
+      - name: Build release executable
+        shell: pwsh
         run: cargo build --release --locked
 
-      - name: Delete existing nightly tag
-        continue-on-error: true
-        run: |
-          git tag -d nightly
-          git push origin :refs/tags/nightly
-
-      - name: Create nightly tag
+      - name: Stage release executable
         shell: pwsh
         run: |
-          git tag nightly
-          git push origin nightly --force
+          New-Item -ItemType Directory -Force -Path .\dist | Out-Null
+          Copy-Item `
+            -LiteralPath .\target\release\webfetch-mcp-bridge.exe `
+            -Destination .\dist\webfetch-mcp-bridge.exe
 
-      - name: Delete old nightly release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete nightly --yes
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webfetch-mcp-bridge-windows-nightly
+          path: dist/webfetch-mcp-bridge.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
-      - name: Create nightly release
+      - name: Replace nightly release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gh release delete nightly --yes --cleanup-tag 2>$null
+
           gh release create nightly `
+            .\dist\webfetch-mcp-bridge.exe `
+            --target "${{ github.sha }}" `
             --title "Nightly Build" `
-            --notes "Automatically generated nightly build"
-
-      - name: Upload EXE
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload nightly `
-            target/release/webfetch-mcp-bridge.exe `
-            --clobber
+            --notes "Automatically generated from commit ${{ github.sha }}." `
+            --prerelease
