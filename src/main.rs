@@ -41,10 +41,21 @@ const CONFIG_FILE: &str = "bridge_config.json";
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../Assets/app_icon_v2.png");
 
 #[derive(Clone, Serialize, Deserialize)]
+struct DiscoveredMcpTool {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default, rename = "inputSchema")]
+    input_schema: Value,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct McpServerEntry {
     alias: String,
     endpoint_url: String,
     bearer_token: String,
+    #[serde(default)]
+    tools: Vec<DiscoveredMcpTool>,
 }
 
 fn default_font_size() -> f32 {
@@ -65,7 +76,7 @@ struct BridgeConfig {
     font_size: f32,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
-    #[serde(default, alias = "mcp_tools")]
+    #[serde(default)]
     mcp_servers: Vec<McpServerEntry>,
 }
 
@@ -309,6 +320,160 @@ fn resolve_safe_path(root_str: &str, rel_or_sub: &str) -> Result<PathBuf, String
     Ok(root.join(candidate))
 }
 
+fn parse_mcp_json(body: &str) -> Result<Value, String> {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        return Ok(value);
+    }
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(data) {
+                return Ok(value);
+            }
+        }
+    }
+    Err("MCP response was neither JSON nor a supported SSE data event".into())
+}
+
+async fn post_mcp_json(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    bearer_token: &str,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let mut request = http
+        .post(endpoint_url)
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(payload);
+    if !bearer_token.trim().is_empty() {
+        request = request.bearer_auth(bearer_token.trim());
+    }
+    if let Some(session_id) = session_id {
+        request = request.header("Mcp-Session-Id", session_id);
+    }
+    let response = request.send().await.map_err(|e| format!("MCP request failed: {e}"))?;
+    let status = response.status();
+    let returned_session = response
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = response.text().await.map_err(|e| format!("MCP read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("MCP HTTP {status}: {body}"));
+    }
+    Ok((parse_mcp_json(&body)?, returned_session))
+}
+
+async fn discover_mcp_tools(
+    endpoint_url: &str,
+    bearer_token: &str,
+) -> Result<Vec<DiscoveredMcpTool>, String> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let initialize_id = Uuid::new_v4().to_string();
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": initialize_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "WebFetch-MCP-bridge",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    let (initialize_response, session_id) =
+        post_mcp_json(&http, endpoint_url, bearer_token, None, &initialize).await?;
+    if initialize_response.get("error").is_some() {
+        return Err(format!("MCP initialize failed: {}", initialize_response["error"]));
+    }
+    if initialize_response.get("result").is_none() {
+        return Err("Endpoint did not return a valid MCP initialize result".into());
+    }
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let mut notification_request = http
+        .post(endpoint_url)
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&initialized);
+    if !bearer_token.trim().is_empty() {
+        notification_request = notification_request.bearer_auth(bearer_token.trim());
+    }
+    if let Some(ref session) = session_id {
+        notification_request = notification_request.header("Mcp-Session-Id", session);
+    }
+    let notification_response = notification_request
+        .send()
+        .await
+        .map_err(|e| format!("MCP initialized notification failed: {e}"))?;
+    if !notification_response.status().is_success() {
+        return Err(format!(
+            "MCP initialized notification returned {}",
+            notification_response.status()
+        ));
+    }
+
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let params = cursor
+            .as_ref()
+            .map(|value| json!({ "cursor": value }))
+            .unwrap_or_else(|| json!({}));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": Uuid::new_v4().to_string(),
+            "method": "tools/list",
+            "params": params
+        });
+        let (response, _) = post_mcp_json(
+            &http,
+            endpoint_url,
+            bearer_token,
+            session_id.as_deref(),
+            &request,
+        )
+        .await?;
+        if response.get("error").is_some() {
+            return Err(format!("tools/list failed: {}", response["error"]));
+        }
+        let page = response
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .cloned()
+            .ok_or_else(|| "tools/list response did not contain result.tools".to_string())?;
+        let mut page_tools: Vec<DiscoveredMcpTool> =
+            serde_json::from_value(page).map_err(|e| format!("Invalid tool list: {e}"))?;
+        tools.append(&mut page_tools);
+        cursor = response
+            .get("result")
+            .and_then(|r| r.get("nextCursor"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(tools)
+}
+
 async fn call_mcp_tool(
     http: &reqwest::Client,
     endpoint_url: &str,
@@ -349,7 +514,6 @@ async fn handle_run(
     let cfg = state.config.read().await.clone();
     let path = uri.path();
     let raw_query = uri.query().unwrap_or("");
-
     if let Err((code, msg)) =
         verify_domain_and_hmac(&cfg, &headers, "GET", path, raw_query, params.ts, &params.sig)
     {
@@ -361,28 +525,22 @@ async fn handle_run(
         "m" => {
             let server_alias = params.a.unwrap_or_default();
             let tool_name = params.tool.unwrap_or_default();
-
             if server_alias.trim().is_empty() {
                 return format_body("Missing MCP server alias: a".into(), params.f.as_deref());
             }
-
             if tool_name.trim().is_empty() {
                 return format_body("Missing MCP tool name: tool".into(), params.f.as_deref());
             }
-
             let args_value = match params.p.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
                     Ok(value) => value,
-                    Err(error) => {
-                        return format_body(
-                            format!("Invalid MCP arguments JSON: {error}"),
-                            params.f.as_deref(),
-                        );
-                    }
+                    Err(error) => return format_body(
+                        format!("Invalid MCP arguments JSON: {error}"),
+                        params.f.as_deref(),
+                    ),
                 },
                 _ => json!({}),
             };
-
             let Some(server) = cfg
                 .mcp_servers
                 .iter()
@@ -393,7 +551,6 @@ async fn handle_run(
                     params.f.as_deref(),
                 );
             };
-
             let result = call_mcp_tool(
                 &state.http,
                 &server.endpoint_url,
@@ -403,7 +560,6 @@ async fn handle_run(
             )
             .await
             .unwrap_or_else(|error| error);
-
             format_body(result, params.f.as_deref())
         }
         other => format_body(
@@ -411,6 +567,7 @@ async fn handle_run(
             params.f.as_deref(),
         ),
     }
+
 }
 
 async fn handle_stage(
@@ -620,7 +777,6 @@ impl TrayController {
         let quit_item = MenuItem::new("End Bridge", true, None);
         let show_id = show_item.id().clone();
         let quit_id = quit_item.id().clone();
-
         menu.append(&show_item).ok()?;
         menu.append(&quit_item).ok()?;
 
@@ -632,7 +788,6 @@ impl TrayController {
             } else {
                 None
             };
-
             if let Some(action) = action {
                 let _ = action_tx.send(action);
                 repaint_ctx.request_repaint();
@@ -645,9 +800,13 @@ impl TrayController {
             .with_icon(tray_icon)
             .build()
             .ok()?;
-
         Some(Self { _tray: tray })
     }
+}
+
+struct DiscoveryResult {
+    index: usize,
+    result: Result<Vec<DiscoveredMcpTool>, String>,
 }
 
 struct BridgeGuiApp {
@@ -662,6 +821,9 @@ struct BridgeGuiApp {
     allow_real_exit: bool,
     tray: Option<TrayController>,
     tray_action_rx: Receiver<TrayAction>,
+    discovery_tx: Sender<DiscoveryResult>,
+    discovery_rx: Receiver<DiscoveryResult>,
+    discovering: Option<usize>,
     new_server_alias: String,
     new_server_endpoint: String,
     new_server_bearer: String,
@@ -731,11 +893,12 @@ impl BridgeGuiApp {
         let live_config = Arc::new(RwLock::new(cfg.clone()));
         let (tray_action_tx, tray_action_rx) = mpsc::channel();
         let tray = TrayController::new(tray_action_tx, ctx.clone());
+        let (discovery_tx, discovery_rx) = mpsc::channel();
         Self {
             config: cfg,
             live_config,
             logs: Arc::new(Mutex::new(vec![format!(
-                "{APP_TITLE} ready. Default port is 6969, dark mode & zero-repaint tray-on-close enabled."
+                "{APP_TITLE} ready. Add an HTTP or HTTPS MCP endpoint, then discover its tools."
             )])),
             running: Arc::new(AtomicBool::new(false)),
             shutdown_tx: None,
@@ -745,6 +908,9 @@ impl BridgeGuiApp {
             allow_real_exit: false,
             tray,
             tray_action_rx,
+            discovery_tx,
+            discovery_rx,
+            discovering: None,
             new_server_alias: String::new(),
             new_server_endpoint: String::new(),
             new_server_bearer: String::new(),
@@ -868,6 +1034,30 @@ impl BridgeGuiApp {
         self.status_msg = "Stopping...".into();
     }
 
+    fn start_tool_discovery(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(server) = self.config.mcp_servers.get(index).cloned() else {
+            return;
+        };
+        self.discovering = Some(index);
+        self.status_msg = format!("Discovering tools from {}...", server.alias);
+        let tx = self.discovery_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|runtime| {
+                    runtime.block_on(discover_mcp_tools(
+                        &server.endpoint_url,
+                        &server.bearer_token,
+                    ))
+                });
+            let _ = tx.send(DiscoveryResult { index, result });
+            repaint_ctx.request_repaint();
+        });
+    }
+
     fn build_signed_url(&mut self) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -951,6 +1141,20 @@ impl eframe::App for BridgeGuiApp {
                     self.end_bridge_process(&ctx);
                     return;
                 }
+            }
+        }
+
+        while let Ok(message) = self.discovery_rx.try_recv() {
+            self.discovering = None;
+            match message.result {
+                Ok(tools) => {
+                    let count = tools.len();
+                    if let Some(server) = self.config.mcp_servers.get_mut(message.index) {
+                        server.tools = tools;
+                        self.status_msg = format!("Discovered {count} tools from {}", server.alias);
+                    }
+                }
+                Err(error) => self.status_msg = format!("Tool discovery failed: {error}"),
             }
         }
 
@@ -1068,6 +1272,11 @@ impl eframe::App for BridgeGuiApp {
                                     .step_by(1.0)
                                     .suffix(" px"),
                                 );
+
+                                ui.label(format!(
+                                    "{:.0} px",
+                                    self.config.font_size
+                                ));
                             });
 
                             if (self.config.font_size - old_font_size).abs()
@@ -1091,21 +1300,51 @@ impl eframe::App for BridgeGuiApp {
                 ui.add_space(8.0);
                 ui.group(|ui| {
                     ui.strong("MCP Servers");
-                    ui.label(
-                        "Add any Streamable HTTP MCP endpoint. Tool names are supplied dynamically when calling the bridge.",
-                    );
+                    ui.label("Add any Streamable HTTP MCP endpoint, then discover its available tools.");
 
-                    let mut remove_idx: Option<usize> = None;
-                    for (idx, server) in self.config.mcp_servers.iter().enumerate() {
+                    let mut remove_index: Option<usize> = None;
+                    let mut discover_index: Option<usize> = None;
+                    for (index, server) in self.config.mcp_servers.iter().enumerate() {
+                        ui.separator();
                         ui.horizontal(|ui| {
-                            ui.label(format!("{} -> {}", server.alias, server.endpoint_url));
+                            ui.strong(&server.alias);
+                            ui.label(&server.endpoint_url);
+                            let busy = self.discovering == Some(index);
+                            if ui
+                                .add_enabled(!busy && self.discovering.is_none(), egui::Button::new(
+                                    if server.tools.is_empty() { "Discover Tools" } else { "Refresh Tools" },
+                                ))
+                                .clicked()
+                            {
+                                discover_index = Some(index);
+                            }
                             if ui.small_button("Remove").clicked() {
-                                remove_idx = Some(idx);
+                                remove_index = Some(index);
                             }
                         });
+                        if self.discovering == Some(index) {
+                            ui.label("Discovering...");
+                        }
+                        if !server.tools.is_empty() {
+                            egui::CollapsingHeader::new(format!("{} discovered tools", server.tools.len()))
+                                .id_salt(format!("server_tools_{index}"))
+                                .show(ui, |ui| {
+                                    for tool in &server.tools {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.monospace(&tool.name);
+                                            if !tool.description.is_empty() {
+                                                ui.label(&tool.description);
+                                            }
+                                        });
+                                    }
+                                });
+                        }
                     }
-                    if let Some(idx) = remove_idx {
-                        self.config.mcp_servers.remove(idx);
+                    if let Some(index) = remove_index {
+                        self.config.mcp_servers.remove(index);
+                    }
+                    if let Some(index) = discover_index {
+                        self.start_tool_discovery(index, &ctx);
                     }
 
                     ui.separator();
@@ -1116,11 +1355,9 @@ impl eframe::App for BridgeGuiApp {
                             ui.label("Server Alias:");
                             ui.text_edit_singleline(&mut self.new_server_alias);
                             ui.end_row();
-
                             ui.label("Endpoint URL:");
                             ui.text_edit_singleline(&mut self.new_server_endpoint);
                             ui.end_row();
-
                             ui.label("Bearer Token:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_server_bearer)
@@ -1128,10 +1365,9 @@ impl eframe::App for BridgeGuiApp {
                             );
                             ui.end_row();
                         });
-
                     let can_add = !self.new_server_alias.trim().is_empty()
-                        && !self.new_server_endpoint.trim().is_empty();
-
+                        && (self.new_server_endpoint.trim().starts_with("http://")
+                            || self.new_server_endpoint.trim().starts_with("https://"));
                     if ui
                         .add_enabled(can_add, egui::Button::new("Add MCP Server"))
                         .clicked()
@@ -1141,23 +1377,25 @@ impl eframe::App for BridgeGuiApp {
                             .config
                             .mcp_servers
                             .iter()
-                            .any(|server| server.alias.eq_ignore_ascii_case(alias));
-
+                            .any(|server| server.alias.eq_ignore_ascii_case(alias)
+                                || server.endpoint_url.eq_ignore_ascii_case(self.new_server_endpoint.trim()));
                         if duplicate {
-                            self.status_msg = format!("MCP server alias already exists: {alias}");
+                            self.status_msg = "MCP alias or endpoint already exists".into();
                         } else {
                             self.config.mcp_servers.push(McpServerEntry {
                                 alias: alias.into(),
                                 endpoint_url: self.new_server_endpoint.trim().into(),
                                 bearer_token: self.new_server_bearer.trim().into(),
+                                tools: Vec::new(),
                             });
                             self.new_server_alias.clear();
                             self.new_server_endpoint.clear();
                             self.new_server_bearer.clear();
-                            self.status_msg = "MCP server added".into();
+                            self.status_msg = "MCP server added. Click Discover Tools to inspect it.".into();
                         }
                     }
                 });
+
                 ui.add_space(8.0);
                 ui.group(|ui| {
                     ui.strong("Signed GET URL Generator");
